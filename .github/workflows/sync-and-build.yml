@@ -1,0 +1,242 @@
+name: Sync Upstream NPM & Build GHCR Image
+
+on:
+  schedule:
+    # Daily at 02:00 UTC (10:00 Asia/Shanghai)
+    - cron: "0 2 * * *"
+  push:
+    branches:
+      - main
+    paths:
+      - "Dockerfile"
+      - ".github/workflows/sync-and-build.yml"
+  workflow_dispatch:
+    inputs:
+      npm_version:
+        description: "Optional upstream NPM version (e.g. 2.17.1). Leave empty to use latest release."
+        required: false
+        default: ""
+      force_build:
+        description: "Force rebuild even if upstream version and digest have not changed"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-and-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check Upstream Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.upstream.outputs.version }}
+      major: ${{ steps.upstream.outputs.major }}
+      minor: ${{ steps.upstream.outputs.minor }}
+      digest: ${{ steps.upstream.outputs.digest }}
+      is_latest: ${{ steps.upstream.outputs.is_latest }}
+      should_build: ${{ steps.upstream.outputs.should_build }}
+      should_update_repo: ${{ steps.upstream.outputs.should_update_repo }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check latest Nginx Proxy Manager version and Docker Hub digest
+        id: upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MANUAL_VERSION_RAW: ${{ github.event.inputs.npm_version }}
+          FORCE_BUILD: ${{ github.event.inputs.force_build }}
+        run: |
+          set -euo pipefail
+
+          CURRENT_VERSION=$(jq -r '.version // ""' upstream.json)
+          CURRENT_DIGEST=$(jq -r '.digest // ""' upstream.json)
+          MANUAL_VERSION="${MANUAL_VERSION_RAW#v}"
+
+          LATEST_RELEASE_TAG=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/NginxProxyManager/nginx-proxy-manager/releases/latest" \
+            | jq -r '.tag_name')
+
+          if [[ -z "${LATEST_RELEASE_TAG}" || "${LATEST_RELEASE_TAG}" == "null" ]]; then
+            echo "::error::Failed to fetch latest Nginx Proxy Manager release tag"
+            exit 1
+          fi
+
+          LATEST_VERSION="${LATEST_RELEASE_TAG#v}"
+
+          if [[ -n "${MANUAL_VERSION}" ]]; then
+            TARGET_VERSION="${MANUAL_VERSION}"
+          else
+            TARGET_VERSION="${LATEST_VERSION}"
+          fi
+
+          if [[ ! "${TARGET_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected NPM version format: ${TARGET_VERSION}"
+            exit 1
+          fi
+
+          echo "Current tracked version: ${CURRENT_VERSION} (digest: ${CURRENT_DIGEST:-none})"
+          echo "Target upstream version: ${TARGET_VERSION} (latest: ${LATEST_VERSION})"
+
+          if ! INSPECT_OUTPUT=$(docker buildx imagetools inspect "docker.io/jc21/nginx-proxy-manager:${TARGET_VERSION}" 2>&1); then
+            echo "Upstream image docker.io/jc21/nginx-proxy-manager:${TARGET_VERSION} is not available on Docker Hub yet."
+            echo "${INSPECT_OUTPUT}"
+            if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
+              echo "should_build=false" >> "${GITHUB_OUTPUT}"
+              echo "should_update_repo=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            exit 1
+          fi
+
+          TARGET_DIGEST=$(echo "${INSPECT_OUTPUT}" | awk '/^Digest:/ {print $2; exit}')
+          if [[ -z "${TARGET_DIGEST}" ]]; then
+            echo "::error::Could not parse upstream image digest"
+            echo "${INSPECT_OUTPUT}"
+            exit 1
+          fi
+
+          echo "Target upstream digest: ${TARGET_DIGEST}"
+
+          IS_LATEST="false"
+          if [[ "${TARGET_VERSION}" == "${LATEST_VERSION}" ]]; then
+            IS_LATEST="true"
+          fi
+
+          SHOULD_BUILD="false"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            SHOULD_BUILD="true"
+          elif [[ "${FORCE_BUILD}" == "true" ]]; then
+            SHOULD_BUILD="true"
+          elif [[ -n "${MANUAL_VERSION}" ]]; then
+            SHOULD_BUILD="true"
+          elif [[ "${TARGET_VERSION}" != "${CURRENT_VERSION}" || "${TARGET_DIGEST}" != "${CURRENT_DIGEST}" ]]; then
+            SHOULD_BUILD="true"
+          fi
+
+          SHOULD_UPDATE_REPO="false"
+          if [[ "${IS_LATEST}" == "true" && ( "${TARGET_VERSION}" != "${CURRENT_VERSION}" || "${TARGET_DIGEST}" != "${CURRENT_DIGEST}" ) ]]; then
+            SHOULD_UPDATE_REPO="true"
+          fi
+
+          MAJOR="${TARGET_VERSION%%.*}"
+          MINOR="${TARGET_VERSION%.*}"
+
+          {
+            echo "version=${TARGET_VERSION}"
+            echo "major=${MAJOR}"
+            echo "minor=${MINOR}"
+            echo "digest=${TARGET_DIGEST}"
+            echo "is_latest=${IS_LATEST}"
+            echo "should_build=${SHOULD_BUILD}"
+            echo "should_update_repo=${SHOULD_UPDATE_REPO}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-and-push:
+    name: Build & Push Image to GHCR
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=${{ needs.check.outputs.version }}
+            type=raw,value=${{ needs.check.outputs.minor }},enable=${{ needs.check.outputs.is_latest == 'true' }}
+            type=raw,value=${{ needs.check.outputs.major }},enable=${{ needs.check.outputs.is_latest == 'true' }}
+            type=raw,value=latest,enable=${{ needs.check.outputs.is_latest == 'true' }}
+          labels: |
+            org.opencontainers.image.title=Nginx Proxy Manager (Cloudflare DNS)
+            org.opencontainers.image.description=Nginx Proxy Manager with pre-installed Certbot Cloudflare DNS plugin
+            org.opencontainers.image.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.base.name=docker.io/jc21/nginx-proxy-manager:${{ needs.check.outputs.version }}
+            org.opencontainers.image.base.digest=${{ needs.check.outputs.digest }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          build-args: |
+            NPM_VERSION=${{ needs.check.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  update-repo:
+    name: Update Tracked Upstream Version
+    needs:
+      - check
+      - build-and-push
+    if: needs.check.outputs.should_update_repo == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Update Dockerfile, upstream.json, and Git tag
+        env:
+          TARGET_VERSION: ${{ needs.check.outputs.version }}
+          TARGET_DIGEST: ${{ needs.check.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          sed -i "s/^ARG NPM_VERSION=.*/ARG NPM_VERSION=${TARGET_VERSION}/" Dockerfile
+
+          jq \
+            --arg version "${TARGET_VERSION}" \
+            --arg digest "${TARGET_DIGEST}" \
+            '.version = $version | .digest = $digest' \
+            upstream.json > upstream.json.tmp
+          mv upstream.json.tmp upstream.json
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add Dockerfile upstream.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: sync nginx-proxy-manager to v${TARGET_VERSION} [skip ci]"
+            git push origin main
+          fi
+
+          TAG="v${TARGET_VERSION}"
+          if [[ -z "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]]; then
+            git tag -a "${TAG}" -m "Nginx Proxy Manager v${TARGET_VERSION} with Cloudflare DNS plugin"
+            git push origin "${TAG}"
+          fi
